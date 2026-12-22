@@ -314,13 +314,11 @@ impl Shared {
         };
         if reliable && matches!(written, Ok(false)) {
             s.channels[channel.0].waiting.push_back(data.to_vec());
-            return Ok(());
         }
         s.drain();
         self.changed(s);
         match written {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(Error::new("the channel's buffer is full")),
+            Ok(_) => Ok(()),
             Err(e) => Err(Error::new(format!("can't send: {e}"))),
         }
     }
@@ -519,7 +517,11 @@ impl Inner {
         match event {
             Str0mEvent::IceConnectionStateChange(IceConnectionState::Checking) => self.set_state(State::Connecting),
             Str0mEvent::IceConnectionStateChange(IceConnectionState::Disconnected) => {
-                self.set_state(State::Disconnected)
+                self.set_state(if self.heard.is_some() {
+                    State::Disconnected
+                } else {
+                    State::Failed
+                })
             }
             // (Back from Disconnected.)
             Str0mEvent::IceConnectionStateChange(IceConnectionState::Connected | IceConnectionState::Completed)

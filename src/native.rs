@@ -69,8 +69,9 @@ fn runtime() -> Result<&'static tokio::runtime::Handle, Error> {
 /// ([`Configuration::native`]).
 #[derive(Clone, Debug, Default)]
 pub struct Options {
-    /// Bind this address and port (port 0: one the system picks) instead of
-    /// every interface's, both families, on ports the system picks.
+    /// Bind this address and port (port 0: one the system picks; the address
+    /// `[::]`: every interface's, both families) instead of every
+    /// interface's, both families, on ports the system picks.
     pub bind: Option<std::net::SocketAddr>,
     /// This side's ICE username fragment and password, instead of random
     /// ones.
@@ -137,9 +138,9 @@ impl PeerConnection {
         self.shared.add_remote_candidate(candidate)
     }
 
-    /// Send `data` on `channel`; an error if it isn't open, or if it isn't
-    /// reliable and its buffer is full. (What a reliable channel's buffer has
-    /// no room for waits its turn here.)
+    /// Send `data` on `channel`; an error if it isn't open. What its buffer
+    /// has no room for waits its turn if the channel is reliable, and is lost
+    /// if it isn't, as it might be on the way.
     pub fn send(&mut self, channel: ChannelId, data: &[u8]) -> Result<(), Error> {
         self.shared.send(channel, data)
     }

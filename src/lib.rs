@@ -94,8 +94,8 @@ pub enum State {
     Connected,
     /// The pair in use stopped answering (it may come back).
     Disconnected,
-    /// The connection broke. (A browser's that was never up may still come
-    /// up, on a candidate it is told later.)
+    /// The connection broke, or found no way through. (One that was never up
+    /// may still come up, on a candidate it is told later.)
     Failed,
     /// Closed, by this side or the other.
     Closed,

@@ -329,18 +329,21 @@ impl Io {
     /// for a relay-only one). Needs the runtime's context.
     pub(super) fn new(config: &Configuration) -> Result<(Io, Vec<Found>), Error> {
         let binds = match config.native.bind {
-            Some(addr) => vec![addr],
-            None => vec![
-                SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
-                SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
-            ],
+            Some(addr) if addr.ip() != Ipv6Addr::UNSPECIFIED => vec![addr],
+            both => {
+                let port = both.map_or(0, |addr| addr.port());
+                vec![
+                    SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
+                    SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)),
+                ]
+            }
         };
         let mut socks = Vec::new();
         for (i, addr) in binds.iter().enumerate() {
             match Sock::bind(*addr) {
                 Ok(s) => socks.push(Arc::new(s)),
                 // (A machine without IPv6 still has IPv4.)
-                Err(e) if config.native.bind.is_none() && i > 0 => log::info!("no IPv6 socket: {e}"),
+                Err(e) if i > 0 => log::info!("no IPv6 socket: {e}"),
                 Err(e) => return Err(Error::new(format!("can't bind UDP {addr}: {e}"))),
             }
         }
@@ -377,7 +380,7 @@ impl Io {
                     }
                 }
                 if local.ip().is_unspecified()
-                    && (local.is_ipv4() || say_loopback)
+                    && (local.is_ipv4() || say_loopback || config.native.bind.is_some())
                     && let Ok(c) = Candidate::host(SocketAddr::new(loopback, local.port()), "udp")
                 {
                     found.push(if say_loopback { Found::Said(c) } else { Found::Unsaid(c) });
