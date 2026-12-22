@@ -5,8 +5,9 @@
 //! browser's own `RTCPeerConnection`.
 //!
 //! A [`PeerConnection`] is told things by calls, and says what happened as
-//! [`Event`]s taken in turn with [`PeerConnection::poll`]. Nothing waits and
-//! nothing calls back, so a game's frame loop can drive it.
+//! [`Event`]s taken in turn: with [`PeerConnection::poll`], which never waits,
+//! so a game's frame loop can drive it, or with [`PeerConnection::event`] in a
+//! task of any runtime's.
 //!
 //! How two peers meet is the caller's: this crate makes descriptions and
 //! candidates and takes the other side's, and carrying them across (a
@@ -41,6 +42,7 @@
 
 #![forbid(unsafe_code)]
 
+mod events;
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
 #[cfg(target_arch = "wasm32")]
@@ -52,6 +54,14 @@ pub use native::{Options, PeerConnection, reaches};
 pub use web::{PeerConnection, reaches};
 
 use std::fmt;
+
+impl PeerConnection {
+    /// The next thing the connection has to say, waited for; `None` once it
+    /// has said [`State::Closed`], after which there is nothing.
+    pub async fn event(&mut self) -> Option<Event> {
+        std::future::poll_fn(|cx| self.poll_event(cx)).await
+    }
+}
 
 /// One of a connection's data channels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -84,8 +94,10 @@ pub enum State {
     Connected,
     /// The pair in use stopped answering (it may come back).
     Disconnected,
-    /// The connection broke.
+    /// The connection broke. (A browser's that was never up may still come
+    /// up, on a candidate it is told later.)
     Failed,
+    /// Closed, by this side or the other.
     Closed,
 }
 

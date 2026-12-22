@@ -8,15 +8,19 @@
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 use str0m::channel::{ChannelConfig, ChannelId as Str0mChannel, Reliability};
 use str0m::config::Fingerprint;
 use str0m::net::{Protocol, Receive};
-use str0m::{Candidate, Event as Str0mEvent, IceConnectionState, IceCreds, Input, Output, Rtc};
+use str0m::{
+    Candidate, CandidateKind, Event as Str0mEvent, IceConnectionState, IceCreds, Input, Output, Rtc, RtcConfig,
+};
 
 use super::gather::{Came, Found, Io, Sock};
+use crate::events::Events;
 use crate::{ChannelId, ChannelOptions, Configuration, Error, Event, SdpType, State};
 
 /// Nothing due: the far future.
@@ -26,12 +30,18 @@ const NEVER: Duration = Duration::from_secs(3600);
 /// pair in use is checked).
 const CHECK: Duration = Duration::from_millis(500);
 
+/// How long a connection that was up may be silent before it is given up
+/// (RFC 7675's consent; a browser's too).
+const SILENCE: Duration = Duration::from_secs(30);
+
 /// A data channel: str0m's id once str0m has it (with this side's
 /// description).
 struct Channel {
     config: ChannelConfig,
     id: Option<Str0mChannel>,
     open: bool,
+    /// A reliable channel's messages that str0m's buffer has no room for yet.
+    waiting: VecDeque<Vec<u8>>,
 }
 
 enum Negotiation {
@@ -47,6 +57,10 @@ enum Negotiation {
 
 struct Inner {
     rtc: Rtc,
+    /// What str0m's connection is made with, its ICE credentials among it.
+    config: RtcConfig,
+    /// This side's candidates in it.
+    local: Vec<Candidate>,
     io: Io,
     channels: Vec<Channel>,
     negotiation: Negotiation,
@@ -58,7 +72,7 @@ struct Inner {
     /// it, wait in `unsaid`).
     described: bool,
     unsaid: Vec<String>,
-    events: VecDeque<Event>,
+    events: Events,
     /// Names for the task to resolve.
     resolve: Vec<(usize, String, u16)>,
     /// str0m's next timeout.
@@ -66,6 +80,12 @@ struct Inner {
     /// Until when the task is waiting: a sooner deadline wakes it.
     waiting_until: Option<Instant>,
     state: Option<State>,
+    /// The connection came up, and when the other side was last heard.
+    heard: Option<Instant>,
+    /// The other side's relayed candidates.
+    relays: Vec<SocketAddr>,
+    /// The addresses the connection goes between.
+    path: Option<(SocketAddr, SocketAddr)>,
     closed: bool,
     /// str0m said an error: nothing more is asked of it.
     dead: bool,
@@ -84,17 +104,20 @@ impl Shared {
         let now = Instant::now();
         let mut builder = Rtc::builder()
             .set_crypto_provider(Arc::new(super::crypto::provider()))
-            .set_fingerprint_verification(!config.native.skip_fingerprint_check);
-        if let Some((ufrag, pass)) = config.native.ice_credentials {
-            builder = builder.set_local_ice_credentials(IceCreds { ufrag, pass });
-        }
+            .set_fingerprint_verification(!config.native.skip_fingerprint_check)
+            .set_local_ice_credentials(match config.native.ice_credentials {
+                Some((ufrag, pass)) => IceCreds { ufrag, pass },
+                None => IceCreds::new(),
+            });
         // ICE checks every half second at most (str0m's default backs off to
         // 3 s), for `checks_for` (9 checks at least, str0m's default).
         builder.set_max_stun_rto(CHECK);
         builder.set_max_stun_retransmits(((config.native.checks_for.as_millis() / CHECK.as_millis()) as usize).max(9));
         let socks = io.socks.clone();
         let mut inner = Inner {
-            rtc: builder.build(now),
+            rtc: builder.clone().build(now),
+            config: builder,
+            local: Vec::new(),
             io,
             channels: Vec::new(),
             negotiation: Negotiation::Idle,
@@ -102,11 +125,14 @@ impl Shared {
             early: Vec::new(),
             described: false,
             unsaid: Vec::new(),
-            events: VecDeque::new(),
+            events: Events::default(),
             resolve: Vec::new(),
             next: now,
             waiting_until: None,
             state: None,
+            heard: None,
+            relays: Vec::new(),
+            path: None,
             closed: false,
             dead: false,
         };
@@ -136,7 +162,16 @@ impl Shared {
     }
 
     pub(super) fn poll(&self) -> Option<Event> {
-        self.lock().events.pop_front()
+        self.lock().events.pop()
+    }
+
+    pub(super) fn poll_event(&self, cx: &mut Context<'_>) -> Poll<Option<Event>> {
+        self.lock().events.poll(cx)
+    }
+
+    pub(super) fn relayed(&self) -> Option<bool> {
+        let s = self.lock();
+        s.path.map(|(from, to)| s.io.relays(from) || s.relays.contains(&to))
     }
 
     pub(super) fn create_channel(&self, label: &str, options: ChannelOptions) -> Result<ChannelId, Error> {
@@ -159,6 +194,7 @@ impl Shared {
             config,
             id: None,
             open: false,
+            waiting: VecDeque::new(),
         });
         Ok(ChannelId(s.channels.len() - 1))
     }
@@ -173,10 +209,14 @@ impl Shared {
             SdpType::Answer => s.answer()?,
         };
         s.drain();
-        s.events.push_back(Event::Description(strip_candidates(&sdp)));
-        s.described = true;
+        s.events.push(Event::Description(strip_candidates(&sdp)));
+        // (Not again for the answer that takes this side's offer's place.)
+        if std::mem::replace(&mut s.described, true) {
+            self.changed(s);
+            return Ok(());
+        }
         for line in std::mem::take(&mut s.unsaid) {
-            s.events.push_back(Event::Candidate(line));
+            s.events.push(Event::Candidate(line));
         }
         let mut found = Vec::new();
         s.resolve = s.io.start(Instant::now(), &mut found);
@@ -192,10 +232,13 @@ impl Shared {
         }
         match type_ {
             SdpType::Offer => {
-                if !matches!(s.negotiation, Negotiation::Idle) {
+                if !matches!(s.negotiation, Negotiation::Idle | Negotiation::Offered(_)) {
                     return Err(Error::new("an offer comes first"));
                 }
                 let offer = SdpOffer::from_sdp_string(sdp).map_err(|e| Error::new(format!("the offer: {e}")))?;
+                if matches!(s.negotiation, Negotiation::Offered(_)) {
+                    s.take_back_offer();
+                }
                 // (Taken when the answer is made.)
                 s.negotiation = Negotiation::Offer(offer);
             }
@@ -260,10 +303,19 @@ impl Shared {
         let Some(id) = c.id.filter(|_| c.open && !s.closed && !s.dead) else {
             return Err(Error::new("the channel isn't open"));
         };
-        let written = match s.rtc.channel(id) {
-            Some(mut c) => c.write(true, data),
-            None => return Err(Error::new("the channel isn't open")),
+        let reliable = matches!(c.config.reliability, Reliability::Reliable);
+        let written = if !c.waiting.is_empty() {
+            Ok(false)
+        } else {
+            match s.rtc.channel(id) {
+                Some(mut c) => c.write(true, data),
+                None => return Err(Error::new("the channel isn't open")),
+            }
         };
+        if reliable && matches!(written, Ok(false)) {
+            s.channels[channel.0].waiting.push_back(data.to_vec());
+            return Ok(());
+        }
         s.drain();
         self.changed(s);
         match written {
@@ -287,11 +339,7 @@ impl Shared {
             }
             s.drain();
         }
-        for i in 0..s.channels.len() {
-            if std::mem::take(&mut s.channels[i].open) {
-                s.events.push_back(Event::Closed(ChannelId(i)));
-            }
-        }
+        s.close_channels();
         s.set_state(State::Closed);
         self.changed(s);
     }
@@ -348,6 +396,21 @@ impl Inner {
         Ok(offer.to_sdp_string())
     }
 
+    /// This side's offer is taken back. str0m would keep the offer's channels
+    /// (and their streams with them): one like it, that offered nothing, takes
+    /// its place.
+    fn take_back_offer(&mut self) {
+        self.rtc = self.config.clone().build(Instant::now());
+        self.drain();
+        for channel in &mut self.channels {
+            channel.id = None;
+        }
+        for candidate in self.local.clone() {
+            self.rtc.add_local_candidate(candidate);
+            self.drain();
+        }
+    }
+
     /// This side's answer to the other's offer, its channels made.
     fn answer(&mut self) -> Result<String, Error> {
         let Negotiation::Offer(offer) = std::mem::replace(&mut self.negotiation, Negotiation::Done) else {
@@ -382,6 +445,9 @@ impl Inner {
 
     fn add_remote(&mut self, candidate: Candidate) {
         let ip = candidate.addr().ip();
+        if candidate.kind() == CandidateKind::Relayed {
+            self.relays.push(candidate.addr());
+        }
         self.rtc.add_remote_candidate(candidate);
         self.drain();
         let mut found = Vec::new();
@@ -400,13 +466,18 @@ impl Inner {
                 Found::Said(c) => (c, true),
                 Found::Unsaid(c) => (c, false),
             };
-            let Some(line) = self.rtc.add_local_candidate(candidate).map(|c| c.to_sdp_string()) else {
+            let Some(line) = self
+                .rtc
+                .add_local_candidate(candidate.clone())
+                .map(|c| c.to_sdp_string())
+            else {
                 continue;
             };
+            self.local.push(candidate);
             self.drain();
             match (say, self.described) {
                 (false, _) => {}
-                (true, true) => self.events.push_back(Event::Candidate(line)),
+                (true, true) => self.events.push(Event::Candidate(line)),
                 (true, false) => self.unsaid.push(line),
             }
         }
@@ -423,6 +494,10 @@ impl Inner {
                     break;
                 }
                 Ok(Output::Transmit(t)) => {
+                    // (DTLS, RFC 7983: the pair in use, not one checked.)
+                    if matches!(t.contents.first(), Some(20..=63)) {
+                        self.path = Some((t.source, t.destination));
+                    }
                     if t.proto == Protocol::Udp {
                         self.io
                             .send(t.source, t.destination, &t.contents, Instant::now(), &mut found);
@@ -431,8 +506,7 @@ impl Inner {
                 Ok(Output::Event(e)) => self.event(e),
                 Err(e) => {
                     log::warn!("the connection broke: {e}");
-                    self.dead = true;
-                    self.set_state(State::Failed);
+                    self.fail();
                 }
             }
         }
@@ -453,27 +527,33 @@ impl Inner {
             {
                 self.set_state(State::Connected)
             }
-            Str0mEvent::Connected => self.set_state(State::Connected),
+            Str0mEvent::Connected => {
+                self.heard = Some(Instant::now());
+                self.set_state(State::Connected);
+            }
             Str0mEvent::ChannelOpen(id, _) => {
                 if let Some(i) = self.channel(id)
                     && !std::mem::replace(&mut self.channels[i].open, true)
                 {
-                    self.events.push_back(Event::Open(ChannelId(i)));
+                    self.events.push(Event::Open(ChannelId(i)));
                 }
             }
             Str0mEvent::ChannelData(d) => {
                 if let Some(i) = self.channel(d.id) {
-                    self.events.push_back(Event::Message(ChannelId(i), d.data));
+                    self.events.push(Event::Message(ChannelId(i), d.data));
                 }
             }
             Str0mEvent::ChannelClose(id) => {
                 if let Some(i) = self.channel(id)
                     && std::mem::take(&mut self.channels[i].open)
                 {
-                    self.events.push_back(Event::Closed(ChannelId(i)));
+                    self.events.push(Event::Closed(ChannelId(i)));
                 }
             }
-            Str0mEvent::Closed => self.set_state(State::Closed),
+            Str0mEvent::Closed => {
+                self.close_channels();
+                self.set_state(State::Closed);
+            }
             _ => {}
         }
     }
@@ -482,10 +562,26 @@ impl Inner {
         self.channels.iter().position(|c| c.id == Some(id))
     }
 
+    fn close_channels(&mut self) {
+        for i in 0..self.channels.len() {
+            self.channels[i].waiting.clear();
+            if std::mem::take(&mut self.channels[i].open) {
+                self.events.push(Event::Closed(ChannelId(i)));
+            }
+        }
+    }
+
+    fn fail(&mut self) {
+        self.dead = true;
+        self.close_channels();
+        self.set_state(State::Failed);
+    }
+
     fn set_state(&mut self, state: State) {
-        if self.state != Some(state) {
+        // (Nothing comes after the end.)
+        if self.state != Some(state) && self.state != Some(State::Closed) {
             self.state = Some(state);
-            self.events.push_back(Event::State(state));
+            self.events.push(Event::State(state));
         }
     }
 
@@ -527,6 +623,8 @@ impl Inner {
             },
         )) {
             log::debug!("a datagram from {source} not taken: {e}");
+        } else if let Some(heard) = &mut self.heard {
+            *heard = now;
         }
         self.drain();
     }
@@ -542,6 +640,32 @@ impl Inner {
         let mut found = Vec::new();
         self.io.due(now, &mut found);
         self.found(found);
+        // (str0m is due more often than this, its checks being sent.)
+        if !self.dead && self.heard.is_some_and(|heard| now >= heard + SILENCE) {
+            log::info!("nothing from the other side in {SILENCE:?}");
+            self.fail();
+        }
+        self.send_waiting();
+    }
+
+    /// Give str0m what waited for room in its buffer.
+    fn send_waiting(&mut self) {
+        for i in 0..self.channels.len() {
+            while !self.dead
+                && let Some(id) = self.channels[i].id
+                && let Some(message) = self.channels[i].waiting.front()
+                && let Some(mut channel) = self.rtc.channel(id)
+            {
+                let written = channel.write(true, message);
+                self.drain();
+                match written {
+                    Ok(false) => break,
+                    Ok(true) => {}
+                    Err(e) => log::warn!("can't send: {e}"),
+                }
+                self.channels[i].waiting.pop_front();
+            }
+        }
     }
 
     fn resolved(&mut self, index: usize, addrs: &[SocketAddr]) {

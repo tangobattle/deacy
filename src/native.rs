@@ -37,6 +37,7 @@ mod driver;
 mod gather;
 
 use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 
 use driver::Shared;
 
@@ -117,6 +118,8 @@ impl PeerConnection {
         self.shared.set_local_description(type_)
     }
 
+    /// The other side's description. An offer takes back this side's own, if
+    /// it made one: answer it.
     pub fn set_remote_description(&mut self, type_: SdpType, sdp: &str) -> Result<(), Error> {
         self.shared.set_remote_description(type_, sdp)
     }
@@ -134,8 +137,9 @@ impl PeerConnection {
         self.shared.add_remote_candidate(candidate)
     }
 
-    /// Send `data` on `channel`; an error if it isn't open or its buffer is
-    /// full.
+    /// Send `data` on `channel`; an error if it isn't open, or if it isn't
+    /// reliable and its buffer is full. (What a reliable channel's buffer has
+    /// no room for waits its turn here.)
     pub fn send(&mut self, channel: ChannelId, data: &[u8]) -> Result<(), Error> {
         self.shared.send(channel, data)
     }
@@ -149,6 +153,17 @@ impl PeerConnection {
     /// The next thing the connection has to say, if any.
     pub fn poll(&mut self) -> Option<Event> {
         self.shared.poll()
+    }
+
+    /// [`PeerConnection::event`], for what isn't an `async fn`.
+    pub fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Option<Event>> {
+        self.shared.poll_event(cx)
+    }
+
+    /// Whether the connection goes through a TURN server, this side's or
+    /// the other's (`None` before it is up).
+    pub fn relayed(&self) -> Option<bool> {
+        self.shared.relayed()
     }
 }
 

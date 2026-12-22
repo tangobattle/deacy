@@ -91,13 +91,14 @@ fn run(a: &mut Side, b: &mut Side, what: &str, mut done: impl FnMut(&Side, &Side
 
 /// Both up, then a message each way on each channel, then one closes and the
 /// other hears.
-fn trade(a: &mut Side, b: &mut Side) {
+fn trade(a: &mut Side, b: &mut Side, relayed: bool) {
     run(a, b, "opening", |a, b| a.up() && b.up());
     for i in 0..2 {
         a.pc.send(a.channels[i], &[b'a', i as u8]).unwrap();
         b.pc.send(b.channels[i], &[b'b', i as u8]).unwrap();
     }
     run(a, b, "trading", |a, b| a.got.len() == 2 && b.got.len() == 2);
+    assert_eq!((a.pc.relayed(), b.pc.relayed()), (Some(relayed), Some(relayed)));
     for i in 0..2 {
         assert!(a.got.contains(&(a.channels[i], vec![b'b', i as u8])));
         assert!(b.got.contains(&(b.channels[i], vec![b'a', i as u8])));
@@ -115,7 +116,53 @@ fn trade(a: &mut Side, b: &mut Side) {
 fn two_connections_trade_messages() {
     let (mut a, mut b) = (Side::new(Configuration::default()), Side::new(Configuration::default()));
     a.pc.set_local_description(SdpType::Offer).unwrap();
-    trade(&mut a, &mut b);
+    trade(&mut a, &mut b, false);
+}
+
+#[test]
+fn an_offer_takes_the_place_of_this_sides_own() {
+    let (mut a, mut b) = (Side::new(Configuration::default()), Side::new(Configuration::default()));
+    a.pc.set_local_description(SdpType::Offer).unwrap();
+    b.pc.set_local_description(SdpType::Offer).unwrap();
+    // (Its own offer goes nowhere.)
+    assert!(matches!(b.pc.poll(), Some(Event::Description(_))));
+    trade(&mut a, &mut b, false);
+}
+
+#[tokio::test]
+async fn events_are_waited_for_until_the_end() {
+    let (mut a, mut b) = (Side::new(Configuration::default()), Side::new(Configuration::default()));
+    a.pc.set_local_description(SdpType::Offer).unwrap();
+    let (mut open, mut closing) = (0, false);
+    loop {
+        tokio::select! {
+            event = a.pc.event(), if !closing => match event.unwrap() {
+                Event::Description(sdp) => {
+                    b.pc.set_remote_description(SdpType::Offer, &sdp).unwrap();
+                    b.pc.set_local_description(SdpType::Answer).unwrap();
+                }
+                Event::Candidate(line) => b.pc.add_remote_candidate(&line).unwrap(),
+                Event::Open(_) => open += 1,
+                _ => {}
+            },
+            event = b.pc.event() => match event {
+                Some(Event::Description(sdp)) => a.pc.set_remote_description(SdpType::Answer, &sdp).unwrap(),
+                Some(Event::Candidate(line)) => a.pc.add_remote_candidate(&line).unwrap(),
+                Some(Event::Open(_)) => open += 1,
+                Some(Event::Closed(_)) => open -= 1,
+                Some(_) => {}
+                None => break,
+            },
+            _ = tokio::time::sleep(Duration::from_secs(20)) => panic!("{open} open"),
+        }
+        if open == 4 && !closing {
+            closing = true;
+            a.pc.close();
+        }
+    }
+    // (The other side's two, closed.)
+    assert_eq!(open, 2);
+    assert_eq!(b.pc.event().await, None);
 }
 
 #[test]
@@ -123,12 +170,10 @@ fn a_reliable_channel_keeps_its_order() {
     let (mut a, mut b) = (Side::new(Configuration::default()), Side::new(Configuration::default()));
     a.pc.set_local_description(SdpType::Offer).unwrap();
     run(&mut a, &mut b, "opening", |a, b| a.up() && b.up());
-    let messages: Vec<Vec<u8>> = (0..500u32).map(|i| i.to_le_bytes().repeat(100)).collect();
+    // (Many times what the channel's buffer holds.)
+    let messages: Vec<Vec<u8>> = (0..500u32).map(|i| i.to_le_bytes().repeat(1000)).collect();
     for message in &messages {
-        // (Its buffer full: until some of it has gone.)
-        while a.pc.send(a.channels[1], message).is_err() {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        a.pc.send(a.channels[1], message).unwrap();
     }
     run(&mut a, &mut b, "sending", |_, b| b.got.len() == messages.len());
     assert!(b.got.iter().map(|(_, data)| data).eq(&messages));
@@ -156,7 +201,7 @@ fn a_direct_start_needs_no_descriptions() {
     a.pc.start_direct("host", password, true).unwrap();
     a.pc.add_remote_candidate(&format!("candidate:1 1 UDP 2122317823 127.0.0.1 {port} typ host"))
         .unwrap();
-    trade(&mut a, &mut b);
+    trade(&mut a, &mut b, false);
 }
 
 #[test]
@@ -173,6 +218,6 @@ fn a_connection_goes_through_a_turn_server_alone() {
     };
     let (mut a, mut b) = (Side::new(config()), Side::new(config()));
     a.pc.set_local_description(SdpType::Offer).unwrap();
-    trade(&mut a, &mut b);
+    trade(&mut a, &mut b, true);
     assert!(server.relayed() > 0);
 }

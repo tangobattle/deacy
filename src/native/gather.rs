@@ -570,6 +570,11 @@ impl Io {
 
     /// Ask every relay for a permission for `ip` (one of the other side's
     /// candidates), before ICE checks it.
+    /// Whether `addr` is an address of this side's on a TURN server.
+    pub(super) fn relays(&self, addr: SocketAddr) -> bool {
+        self.relays.iter().any(|r| r.relayed == Some(addr))
+    }
+
     pub(super) fn permit(&mut self, ip: IpAddr, now: Instant, found: &mut Vec<Found>) {
         for relay in &mut self.relays {
             if relay.relayed.is_some() && !relay.client.have_permission(TransportType::Udp, ip) {

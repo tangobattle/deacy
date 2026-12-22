@@ -46,6 +46,7 @@ web-sys = { version = "0.3", features = [
     "RtcConfiguration",
     "RtcDataChannel",
     "RtcDataChannelInit",
+    "RtcDataChannelState",
     "RtcDataChannelType",
     "RtcIceCandidate",
     "RtcIceCandidateInit",
@@ -56,6 +57,7 @@ web-sys = { version = "0.3", features = [
     "RtcSdpType",
     "RtcSessionDescription",
     "RtcSessionDescriptionInit",
+    "RtcSignalingState",
 ] }
 
 # The tests' TURN server signs its responses (STUN's long-term credentials).

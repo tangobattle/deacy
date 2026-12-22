@@ -21,6 +21,17 @@ async fn sleep(ms: i32) {
 
 #[wasm_bindgen_test]
 async fn two_connections_in_a_page_trade_messages() {
+    trade(false).await;
+}
+
+#[wasm_bindgen_test]
+async fn an_offer_takes_the_place_of_this_sides_own() {
+    trade(true).await;
+}
+
+/// The first offers (and the second as well, its offer going nowhere, if
+/// `both`), each says its number to the other, and one closes.
+async fn trade(both: bool) {
     let options = ChannelOptions {
         stream: 0,
         ordered: false,
@@ -28,6 +39,10 @@ async fn two_connections_in_a_page_trade_messages() {
     };
     let mut pcs = [0, 1].map(|_| PeerConnection::new(Configuration::default()).unwrap());
     let channels = pcs.each_mut().map(|pc| pc.create_channel("test", options).unwrap());
+    if both {
+        pcs[1].set_local_description(SdpType::Offer).unwrap();
+        while !matches!(pcs[1].event().await, Some(Event::Description(_))) {}
+    }
     pcs[0].set_local_description(SdpType::Offer).unwrap();
     let mut got: [Option<Vec<u8>>; 2] = Default::default();
     for _ in 0..1000 {
@@ -51,6 +66,11 @@ async fn two_connections_in_a_page_trade_messages() {
             }
         }
         if got == [Some(vec![1]), Some(vec![0])] {
+            pcs[0].close();
+            for pc in &mut pcs {
+                while !matches!(pc.event().await.unwrap(), Event::Closed(_)) {}
+            }
+            while pcs[0].event().await.is_some() {}
             return;
         }
         sleep(10).await;

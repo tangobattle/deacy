@@ -9,16 +9,17 @@
 //! [`PeerConnection`] is neither `Send` nor `Sync` (the wasm build has threads: nothing here asserts otherwise).
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::rc::Rc;
+use std::task::{Context, Poll};
 
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast as _, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
+use crate::events::Events;
 use crate::{ChannelId, ChannelOptions, Configuration, Error, Event, SdpType, State};
 
-type Queue = Rc<RefCell<VecDeque<Event>>>;
+type Queue = Rc<RefCell<Events>>;
 
 /// The browser's connection reaches every candidate it is told.
 pub fn reaches(_candidate: &str) -> bool {
@@ -52,7 +53,7 @@ fn js_error(value: JsValue) -> Error {
 /// A Promise that rejected, logged, and the connection failed.
 fn fail(events: &Queue, what: &str, e: JsValue) {
     log::error!("{what} failed: {}", js_error(e));
-    events.borrow_mut().push_back(Event::State(State::Failed));
+    events.borrow_mut().push(Event::State(State::Failed));
 }
 
 /// A data channel and its handlers.
@@ -106,7 +107,7 @@ impl PeerConnection {
         let on_candidate = handler(move |ev: web_sys::RtcPeerConnectionIceEvent| {
             // (No candidate, or an empty one: the end of gathering, which says nothing.)
             if let Some(line) = ev.candidate().map(|c| c.candidate()).filter(|line| !line.is_empty()) {
-                q.borrow_mut().push_back(Event::Candidate(line));
+                q.borrow_mut().push(Event::Candidate(line));
             }
         });
         pc.set_onicecandidate(Some(function(&on_candidate)));
@@ -120,7 +121,7 @@ impl PeerConnection {
                 // (`new` and `connecting` are both not up yet.)
                 _ => State::Connecting,
             };
-            q.borrow_mut().push_back(Event::State(state));
+            q.borrow_mut().push(Event::State(state));
         });
         pc.set_onconnectionstatechange(Some(function(&on_state)));
         Ok(PeerConnection {
@@ -147,9 +148,9 @@ impl PeerConnection {
         dc.set_binary_type(web_sys::RtcDataChannelType::Arraybuffer);
         let id = ChannelId(self.channels.len());
         let q = self.events.clone();
-        let on_open = handler(move |_: JsValue| q.borrow_mut().push_back(Event::Open(id)));
+        let on_open = handler(move |_: JsValue| q.borrow_mut().push(Event::Open(id)));
         let q = self.events.clone();
-        let on_close = handler(move |_: JsValue| q.borrow_mut().push_back(Event::Closed(id)));
+        let on_close = handler(move |_: JsValue| q.borrow_mut().push(Event::Closed(id)));
         let q = self.events.clone();
         let on_message = handler(move |ev: web_sys::MessageEvent| {
             let Ok(buffer) = ev.data().dyn_into::<js_sys::ArrayBuffer>() else {
@@ -157,7 +158,7 @@ impl PeerConnection {
                 return;
             };
             q.borrow_mut()
-                .push_back(Event::Message(id, js_sys::Uint8Array::new(&buffer).to_vec()));
+                .push(Event::Message(id, js_sys::Uint8Array::new(&buffer).to_vec()));
         });
         dc.set_onopen(Some(function(&on_open)));
         dc.set_onclose(Some(function(&on_close)));
@@ -188,7 +189,7 @@ impl PeerConnection {
                 return fail(&events, "setLocalDescription", e);
             }
             if let Some(description) = pc.local_description() {
-                events.borrow_mut().push_back(Event::Description(description.sdp()));
+                events.borrow_mut().push(Event::Description(description.sdp()));
             }
         });
         Ok(())
@@ -199,7 +200,20 @@ impl PeerConnection {
         init.set_sdp(sdp);
         let (pc, events) = (self.pc.clone(), self.events.clone());
         wasm_bindgen_futures::spawn_local(async move {
-            if let Err(e) = JsFuture::from(pc.set_remote_description(&init)).await {
+            // An offer takes back this side's own. (Both asked for at once: the browser does them in order, and
+            // before an answer asked for after them.)
+            let rollback = (type_ == SdpType::Offer
+                && pc.signaling_state() == web_sys::RtcSignalingState::HaveLocalOffer)
+                .then(|| {
+                    pc.set_local_description(&web_sys::RtcSessionDescriptionInit::new(web_sys::RtcSdpType::Rollback))
+                });
+            let set = pc.set_remote_description(&init);
+            if let Some(rollback) = rollback
+                && let Err(e) = JsFuture::from(rollback).await
+            {
+                fail(&events, "taking the offer back", e);
+            }
+            if let Err(e) = JsFuture::from(set).await {
                 fail(&events, "setRemoteDescription", e);
             }
         });
@@ -220,10 +234,11 @@ impl PeerConnection {
             init.set_sdp_m_line_index(Some(0));
             Some(web_sys::RtcIceCandidate::new(&init).map_err(js_error)?)
         };
-        let (pc, events) = (self.pc.clone(), self.events.clone());
+        let pc = self.pc.clone();
         wasm_bindgen_futures::spawn_local(async move {
             if let Err(e) = JsFuture::from(pc.add_ice_candidate_with_opt_rtc_ice_candidate(candidate.as_ref())).await {
-                fail(&events, "addIceCandidate", e);
+                // (The connection has its others.)
+                log::warn!("a candidate refused: {}", js_error(e));
             }
         });
         Ok(())
@@ -240,31 +255,53 @@ impl PeerConnection {
             .map_err(js_error)
     }
 
+    /// (The browser says nothing of a connection its own page closed.)
     pub fn close(&mut self) {
-        for c in &self.channels {
+        if self.pc.connection_state() == web_sys::RtcPeerConnectionState::Closed {
+            return;
+        }
+        self.silence();
+        let mut events = self.events.borrow_mut();
+        for (i, c) in self.channels.iter().enumerate() {
+            if c.dc.ready_state() == web_sys::RtcDataChannelState::Open {
+                events.push(Event::Closed(ChannelId(i)));
+            }
             c.dc.close();
         }
         self.pc.close();
+        events.push(Event::State(State::Closed));
     }
 
     pub fn poll(&mut self) -> Option<Event> {
-        self.events.borrow_mut().pop_front()
+        self.events.borrow_mut().pop()
     }
-}
 
-impl Drop for PeerConnection {
-    /// The channels closed, then the connection, and their handlers taken off first: one the browser called after
-    /// its `Closure` is dropped would throw.
-    fn drop(&mut self) {
+    /// [`PeerConnection::event`], for what isn't an `async fn`.
+    pub fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Option<Event>> {
+        self.events.borrow_mut().poll(cx)
+    }
+
+    /// Whether the connection goes through a TURN server. (The browser says so only later, in its statistics.)
+    pub fn relayed(&self) -> Option<bool> {
+        None
+    }
+
+    /// The handlers taken off: one the browser called after its `Closure` is dropped would throw.
+    fn silence(&self) {
         for c in &self.channels {
             c.dc.set_onopen(None);
             c.dc.set_onclose(None);
             c.dc.set_onmessage(None);
-            c.dc.close();
         }
         self.pc.set_onicecandidate(None);
         self.pc.set_onconnectionstatechange(None);
-        self.pc.close();
+    }
+}
+
+impl Drop for PeerConnection {
+    fn drop(&mut self) {
+        self.close();
+        self.silence();
     }
 }
 
