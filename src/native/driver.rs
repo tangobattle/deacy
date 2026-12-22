@@ -36,6 +36,10 @@ const CHECK: Duration = Duration::from_millis(500);
 /// (RFC 7675's consent; a browser's too).
 const SILENCE: Duration = Duration::from_secs(30);
 
+/// How long a closed connection has to send what its reliable channels were
+/// given.
+const LINGER: Duration = Duration::from_secs(2);
+
 /// A data channel: str0m's id once str0m has it (with this side's
 /// description).
 struct Channel {
@@ -91,6 +95,8 @@ struct Inner {
     /// The addresses the connection goes between.
     path: Option<(SocketAddr, SocketAddr)>,
     closed: bool,
+    /// Until when a closed connection may take to send what it has.
+    lingers: Option<Instant>,
     /// str0m said an error: nothing more is asked of it.
     dead: bool,
 }
@@ -139,6 +145,7 @@ impl Shared {
             relays: Vec::new(),
             path: None,
             closed: false,
+            lingers: None,
             dead: false,
         };
         inner.drain();
@@ -339,13 +346,10 @@ impl Shared {
             return;
         }
         s.closed = true;
-        if !s.dead {
-            // (str0m's `disconnect` would only go quiet: the other side would
-            // have to miss this one.)
-            if let Err(e) = s.rtc.close() {
-                log::debug!("closing: {e}");
-            }
-            s.drain();
+        if s.state == Some(State::Connected) && s.unsent() {
+            s.lingers = Some(Instant::now() + LINGER);
+        } else {
+            s.end();
         }
         s.close_channels();
         s.set_state(State::Closed);
@@ -354,6 +358,41 @@ impl Shared {
 }
 
 impl Inner {
+    /// Whether a reliable channel has something the other side hasn't said it
+    /// has.
+    fn unsent(&mut self) -> bool {
+        self.channels.iter().any(|c| {
+            matches!(c.config.reliability, Reliability::Reliable)
+                && (!c.waiting.is_empty()
+                    || c.id
+                        .and_then(|id| self.rtc.channel(id))
+                        .is_some_and(|mut c| c.buffered_amount() > 0))
+        })
+    }
+
+    /// Tell the other side that it is over. (str0m's `disconnect` would only
+    /// go quiet: the other side would have to miss this one.)
+    fn end(&mut self) {
+        self.lingers = None;
+        if self.dead {
+            return;
+        }
+        if let Err(e) = self.rtc.close() {
+            log::debug!("closing: {e}");
+        }
+        self.drain();
+    }
+
+    /// Whether a closed connection still has something to do.
+    fn lingering(&mut self) -> bool {
+        let Some(until) = self.lingers else { return false };
+        if !self.dead && Instant::now() < until && self.unsent() {
+            return true;
+        }
+        self.end();
+        false
+    }
+
     /// [`Shared::start_direct`].
     fn start_direct(&mut self, ufrag: &str, pwd: &str, dialing: bool) -> Result<(), Error> {
         let mut api = self.rtc.direct_api();
@@ -536,6 +575,10 @@ impl Inner {
     }
 
     fn event(&mut self, event: Str0mEvent) {
+        // (Nobody listens.)
+        if self.closed {
+            return;
+        }
         match event {
             // (There is nothing to check before the other side's description:
             // `remote_in`.)
@@ -592,7 +635,6 @@ impl Inner {
 
     fn close_channels(&mut self) {
         for i in 0..self.channels.len() {
-            self.channels[i].waiting.clear();
             if std::mem::take(&mut self.channels[i].open) {
                 self.events.push(Event::Closed(ChannelId(i)));
             }
@@ -616,7 +658,10 @@ impl Inner {
     /// When the task is next due: str0m's timeout or a server's.
     fn deadline(&self) -> Instant {
         let next = if self.dead { Instant::now() + NEVER } else { self.next };
-        self.io.next().map_or(next, |t| t.min(next))
+        [self.io.next(), self.lingers]
+            .into_iter()
+            .flatten()
+            .fold(next, Instant::min)
     }
 
     /// Every datagram that came on socket `i`.
@@ -668,7 +713,7 @@ impl Inner {
 
     /// Tell str0m the time, and take what it has due by it.
     fn tick(&mut self) {
-        if self.dead || self.closed {
+        if self.dead {
             return;
         }
         if let Err(e) = self.rtc.handle_input(Input::Timeout(Instant::now())) {
@@ -750,7 +795,7 @@ async fn drive(shared: Arc<Shared>, socks: Vec<Arc<Sock>>) {
     loop {
         let wait = {
             let mut s = shared.lock();
-            if s.closed {
+            if s.closed && !s.lingering() {
                 break;
             }
             for (i, host, port) in std::mem::take(&mut s.resolve) {

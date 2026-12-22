@@ -180,6 +180,21 @@ fn a_reliable_channel_keeps_its_order() {
 }
 
 #[test]
+fn what_was_sent_before_closing_arrives() {
+    let (mut a, mut b) = (Side::new(Configuration::default()), Side::new(Configuration::default()));
+    a.pc.set_local_description(SdpType::Offer).unwrap();
+    run(&mut a, &mut b, "opening", |a, b| a.up() && b.up());
+    for i in 0..100u8 {
+        a.pc.send(a.channels[1], &[i; 10_000]).unwrap();
+    }
+    a.pc.close();
+    run(&mut a, &mut b, "closing", |_, b| {
+        b.states.last() == Some(&State::Closed)
+    });
+    assert_eq!(b.got.len(), 100);
+}
+
+#[test]
 fn a_direct_start_needs_no_descriptions() {
     let port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .unwrap()

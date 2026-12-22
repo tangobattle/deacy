@@ -145,8 +145,9 @@ impl PeerConnection {
         self.shared.send(channel, data)
     }
 
-    /// Close it: the other side is told (if the path is up), the sockets
-    /// let go, and [`crate::State::Closed`] said.
+    /// Close it: [`crate::State::Closed`] is said at once. What the reliable
+    /// channels were given is still sent, for two seconds at most, then the
+    /// other side is told (if the path is up) and the sockets let go.
     pub fn close(&mut self) {
         self.shared.close();
     }
