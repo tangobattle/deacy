@@ -1,9 +1,11 @@
 //! A connection's state, the calls on it, and the task that drives it
 //! (the module's docs).
 //!
-//! str0m's one rule: every change to it (a datagram, a timeout, a send, a
+//! str0m's rules: every change to it (a datagram, a timeout, a send, a
 //! description, a candidate) is followed by taking all its output, up to its
-//! next timeout, before the next change ([`Inner::drain`]).
+//! next timeout, before the next change ([`Inner::drain`]); and it knows the
+//! time only as it is told, so a call tells it first ([`Inner::tick`]): a
+//! handshake begun a while ago by its clock would be over as it begins.
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -80,6 +82,8 @@ struct Inner {
     /// Until when the task is waiting: a sooner deadline wakes it.
     waiting_until: Option<Instant>,
     state: Option<State>,
+    /// A direct host nobody has dialed: DTLS is yet to start.
+    undialed: bool,
     /// The connection came up, and when the other side was last heard.
     heard: Option<Instant>,
     /// The other side's relayed candidates.
@@ -130,6 +134,7 @@ impl Shared {
             next: now,
             waiting_until: None,
             state: None,
+            undialed: false,
             heard: None,
             relays: Vec::new(),
             path: None,
@@ -204,6 +209,7 @@ impl Shared {
         if s.closed {
             return Err(Error::new("the connection is closed"));
         }
+        s.tick();
         let sdp = match type_ {
             SdpType::Offer => s.offer()?,
             SdpType::Answer => s.answer()?,
@@ -230,6 +236,7 @@ impl Shared {
         if s.closed {
             return Err(Error::new("the connection is closed"));
         }
+        s.tick();
         match type_ {
             SdpType::Offer => {
                 if !matches!(s.negotiation, Negotiation::Idle | Negotiation::Offered(_)) {
@@ -268,6 +275,7 @@ impl Shared {
         if s.closed || !matches!(s.negotiation, Negotiation::Idle) {
             return Err(Error::new("a direct start comes first"));
         }
+        s.tick();
         s.start_direct(ufrag, pwd, dialing)?;
         self.changed(s);
         Ok(())
@@ -289,6 +297,7 @@ impl Shared {
         };
         let mut s = self.lock();
         if s.remote {
+            s.tick();
             s.add_remote(candidate);
         } else {
             s.early.push(candidate);
@@ -299,6 +308,7 @@ impl Shared {
 
     pub(super) fn send(&self, channel: ChannelId, data: &[u8]) -> Result<(), Error> {
         let mut s = self.lock();
+        s.tick();
         let c = &s.channels[channel.0];
         let Some(id) = c.id.filter(|_| c.open && !s.closed && !s.dead) else {
             return Err(Error::new("the channel isn't open"));
@@ -356,10 +366,6 @@ impl Inner {
             hash_func: "sha-256".into(),
             bytes: vec![0; 32],
         });
-        api.start_dtls(dialing)
-            .map_err(|e| Error::new(format!("can't start DTLS: {e}")))?;
-        api.start_sctp(dialing);
-        self.drain();
         for i in 0..self.channels.len() {
             let id = self
                 .rtc
@@ -368,11 +374,26 @@ impl Inner {
             self.channels[i].id = Some(id);
             self.drain();
         }
+        // (The handshake has so long from its start: the host's starts when
+        // it is dialed.)
+        self.undialed = !dialing;
+        if dialing {
+            self.start_dtls(true)?;
+        }
         self.negotiation = Negotiation::Done;
         // (No candidate of this side's is said to anyone.)
         self.described = true;
         self.unsaid.clear();
         self.remote_in();
+        Ok(())
+    }
+
+    fn start_dtls(&mut self, dialing: bool) -> Result<(), Error> {
+        let mut api = self.rtc.direct_api();
+        api.start_dtls(dialing)
+            .map_err(|e| Error::new(format!("can't start DTLS: {e}")))?;
+        api.start_sctp(dialing);
+        self.drain();
         Ok(())
     }
 
@@ -436,6 +457,7 @@ impl Inner {
     /// waited for it go there.
     fn remote_in(&mut self) {
         self.remote = true;
+        self.set_state(State::Connecting);
         for c in std::mem::take(&mut self.early) {
             self.add_remote(c);
         }
@@ -515,7 +537,11 @@ impl Inner {
 
     fn event(&mut self, event: Str0mEvent) {
         match event {
-            Str0mEvent::IceConnectionStateChange(IceConnectionState::Checking) => self.set_state(State::Connecting),
+            // (There is nothing to check before the other side's description:
+            // `remote_in`.)
+            Str0mEvent::IceConnectionStateChange(IceConnectionState::Checking) if self.remote => {
+                self.set_state(State::Connecting)
+            }
             Str0mEvent::IceConnectionStateChange(IceConnectionState::Disconnected) => {
                 self.set_state(if self.heard.is_some() {
                     State::Disconnected
@@ -615,7 +641,7 @@ impl Inner {
         }
         // (What is neither STUN, DTLS nor RTP isn't str0m's.)
         let Ok(contents) = data.try_into() else { return };
-        if let Err(e) = self.rtc.handle_input(Input::Receive(
+        let input = Input::Receive(
             now,
             Receive {
                 proto: Protocol::Udp,
@@ -623,7 +649,16 @@ impl Inner {
                 destination,
                 contents,
             },
-        )) {
+        );
+        if self.undialed && self.rtc.accepts(&input) {
+            self.undialed = false;
+            self.tick();
+            if let Err(e) = self.start_dtls(false) {
+                log::warn!("{e}");
+                return self.fail();
+            }
+        }
+        if let Err(e) = self.rtc.handle_input(input) {
             log::debug!("a datagram from {source} not taken: {e}");
         } else if let Some(heard) = &mut self.heard {
             *heard = now;
@@ -631,13 +666,21 @@ impl Inner {
         self.drain();
     }
 
+    /// Tell str0m the time, and take what it has due by it.
+    fn tick(&mut self) {
+        if self.dead || self.closed {
+            return;
+        }
+        if let Err(e) = self.rtc.handle_input(Input::Timeout(Instant::now())) {
+            log::warn!("the connection's timeout: {e}");
+        }
+        self.drain();
+    }
+
     /// What is due at `now`.
     fn due(&mut self, now: Instant) {
-        if !self.dead && now >= self.next {
-            if let Err(e) = self.rtc.handle_input(Input::Timeout(now)) {
-                log::warn!("the connection's timeout: {e}");
-            }
-            self.drain();
+        if now >= self.next {
+            self.tick();
         }
         let mut found = Vec::new();
         self.io.due(now, &mut found);
