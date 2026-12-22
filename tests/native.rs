@@ -70,6 +70,21 @@ impl Side {
     }
 }
 
+/// A browser that takes its own offer back can only take one whose section has
+/// the name it gave its own: 0.
+#[test]
+fn an_offer_names_its_section_as_browsers_do() {
+    let mut a = Side::new(Configuration::default());
+    a.pc.set_local_description(SdpType::Offer).unwrap();
+    let Some(Event::Description(sdp)) = a.pc.poll() else {
+        panic!("no description");
+    };
+    assert!(
+        sdp.contains("a=mid:0\r\n") && sdp.contains("a=group:BUNDLE 0\r\n"),
+        "{sdp}"
+    );
+}
+
 /// Run both until `done`, or fail.
 fn run(a: &mut Side, b: &mut Side, what: &str, mut done: impl FnMut(&Side, &Side) -> bool) {
     let from = Instant::now();

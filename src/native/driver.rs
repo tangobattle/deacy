@@ -53,8 +53,9 @@ struct Channel {
 enum Negotiation {
     /// No description yet.
     Idle,
-    /// This side offered; the other side's answer is awaited.
-    Offered(SdpPendingOffer),
+    /// This side offered; the other side's answer is awaited. (With str0m's
+    /// name for the offer's one section: see [`name_section`].)
+    Offered(SdpPendingOffer, String),
     /// The other side offered; this side's answer is to be made.
     Offer(SdpOffer),
     /// Both descriptions in.
@@ -246,21 +247,23 @@ impl Shared {
         s.tick();
         match type_ {
             SdpType::Offer => {
-                if !matches!(s.negotiation, Negotiation::Idle | Negotiation::Offered(_)) {
+                if !matches!(s.negotiation, Negotiation::Idle | Negotiation::Offered(..)) {
                     return Err(Error::new("an offer comes first"));
                 }
                 let offer = SdpOffer::from_sdp_string(sdp).map_err(|e| Error::new(format!("the offer: {e}")))?;
-                if matches!(s.negotiation, Negotiation::Offered(_)) {
+                if matches!(s.negotiation, Negotiation::Offered(..)) {
                     s.take_back_offer();
                 }
                 // (Taken when the answer is made.)
                 s.negotiation = Negotiation::Offer(offer);
             }
             SdpType::Answer => {
-                let Negotiation::Offered(pending) = std::mem::replace(&mut s.negotiation, Negotiation::Done) else {
+                let Negotiation::Offered(pending, section) = std::mem::replace(&mut s.negotiation, Negotiation::Done)
+                else {
                     return Err(Error::new("an answer needs this side's offer"));
                 };
-                let answer = SdpAnswer::from_sdp_string(sdp).map_err(|e| Error::new(format!("the answer: {e}")))?;
+                let answer = SdpAnswer::from_sdp_string(&name_section(sdp, &section))
+                    .map_err(|e| Error::new(format!("the answer: {e}")))?;
                 s.rtc
                     .sdp_api()
                     .accept_answer(pending, answer)
@@ -450,8 +453,10 @@ impl Inner {
         for (c, id) in self.channels.iter_mut().zip(ids) {
             c.id = Some(id);
         }
-        self.negotiation = Negotiation::Offered(pending);
-        Ok(offer.to_sdp_string())
+        let sdp = offer.to_sdp_string();
+        let section = section(&sdp).unwrap_or_default().to_owned();
+        self.negotiation = Negotiation::Offered(pending, section);
+        Ok(name_section(&sdp, "0"))
     }
 
     /// This side's offer is taken back. str0m would keep the offer's channels
@@ -762,6 +767,28 @@ impl Inner {
         let found = self.io.resolved(index, addrs, Instant::now());
         self.found(found);
     }
+}
+
+/// The name (`mid`) of `sdp`'s one section, the data channels'.
+fn section(sdp: &str) -> Option<&str> {
+    sdp.lines().find_map(|line| line.strip_prefix("a=mid:"))
+}
+
+/// `sdp` with its one section called `name`. str0m makes a name up for each
+/// offer; browsers count from 0, and one that takes its own offer back for
+/// this side's can't start SCTP in a section of another name (Chrome: "Failed
+/// to start SCTP transport").
+fn name_section(sdp: &str, name: &str) -> String {
+    let mut out = String::with_capacity(sdp.len());
+    for line in sdp.lines() {
+        match line {
+            _ if line.starts_with("a=mid:") => out.push_str(&format!("a=mid:{name}")),
+            _ if line.starts_with("a=group:BUNDLE ") => out.push_str(&format!("a=group:BUNDLE {name}")),
+            _ => out.push_str(line),
+        }
+        out.push_str("\r\n");
+    }
+    out
 }
 
 /// `sdp` without its candidates: they are said one by one.
