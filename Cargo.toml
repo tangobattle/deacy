@@ -1,0 +1,63 @@
+[package]
+name = "deacy"
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+description = "WebRTC data channels between two peers, one API everywhere: pure Rust natively (str0m), the browser's RTCPeerConnection on the web"
+repository = "https://github.com/tangobattle/deacy"
+
+[dependencies]
+log = "0.4"
+
+# Native: ICE, DTLS and SCTP are str0m's, sans I/O, its crypto pure Rust
+# (dimpl and RustCrypto).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+str0m = { version = "0.24.1", default-features = false, features = ["rust-crypto"] }
+# The connections' runtime, a thread of its own: their sockets, timers and
+# the servers' names resolved.
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
+# Each datagram's destination address (which candidate it came to), and the
+# sockets made IPv6-only.
+quinn-udp = { version = "0.6", default-features = false }
+socket2 = "0.6"
+# The interfaces' addresses: the host candidates.
+if-addrs = "0.15"
+# A STUN server asked the address the Internet sees, and a TURN server for
+# a relayed one (sans I/O).
+stun-proto = "2"
+turn-client-proto = "0.7"
+
+# The web: the browser's connection and data channels, and the Promises they
+# answer with awaited.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2.126"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "MessageEvent",
+    "RtcConfiguration",
+    "RtcDataChannel",
+    "RtcDataChannelInit",
+    "RtcDataChannelType",
+    "RtcIceCandidate",
+    "RtcIceCandidateInit",
+    "RtcIceTransportPolicy",
+    "RtcPeerConnection",
+    "RtcPeerConnectionIceEvent",
+    "RtcPeerConnectionState",
+    "RtcSdpType",
+    "RtcSessionDescription",
+    "RtcSessionDescriptionInit",
+] }
+
+# The tests' TURN server signs its responses (STUN's long-term credentials).
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+hmac = "0.12"
+md-5 = "0.10"
+sha1 = "0.10"
+
+# The web's test runs in a browser (wasm-bindgen-test-runner).
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Window"] }
