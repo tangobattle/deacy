@@ -249,7 +249,7 @@ impl Query {
     fn poll(&mut self, now: Instant, socks: &[Arc<Sock>]) -> bool {
         let at = self.at(now);
         while let Some(t) = self.agent.poll_transmit(at) {
-            send_on(socks, self.sock, t.data.as_ref(), t.to);
+            send_on(socks, self.sock, t.data, t.to);
         }
         match self.agent.poll(at) {
             StunAgentPollRet::WaitUntil(t) => {

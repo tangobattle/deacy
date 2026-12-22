@@ -82,7 +82,9 @@ impl Shared {
         let _context = runtime.enter();
         let (io, found) = Io::new(&config)?;
         let now = Instant::now();
-        let mut builder = Rtc::builder().set_fingerprint_verification(!config.native.skip_fingerprint_check);
+        let mut builder = Rtc::builder()
+            .set_crypto_provider(Arc::new(super::crypto::provider()))
+            .set_fingerprint_verification(!config.native.skip_fingerprint_check);
         if let Some((ufrag, pass)) = config.native.ice_credentials {
             builder = builder.set_local_ice_credentials(IceCreds { ufrag, pass });
         }
